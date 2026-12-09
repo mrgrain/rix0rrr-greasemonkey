@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         QuickApprove
 // @namespace    http://rix0r.nl/
-// @version      0.1.0
+// @version      0.2.0
 // @description  Quickly Approve GitHub Deployments
 // @author       Rico
 // @require      http://code.jquery.com/jquery-latest.js
@@ -71,16 +71,17 @@ function runScan() {
 function scan() {
     return __awaiter(this, void 0, void 0, function* () {
         const pr = currentPullRequest();
-        if (!pr || (findDeploymentBoxes().length === 0 && findChecksSections().length === 0)) {
+        if (!pr || (findDeploymentBoxes().length === 0 && findChecksSections().length === 0 && findSidebarSections().length === 0)) {
             $(`.${OWN_CLASS}`).remove();
             return;
         }
         const pending = [];
-        for (const deployment of yield waitingDeployments(pr.url)) {
+        for (const deployment of mergeDeployments(yield waitingDeployments(pr.url), sidebarWaitingDeployments())) {
             if (!approvedRuns.has(deployment.runId) && (yield approvalForm(deployment.runUrl))) {
                 pending.push(deployment);
             }
         }
+        findSidebarSections().forEach((section) => renderButtonsInSidebar(section, pending));
         // The DOM may have changed while we were fetching. Prefer GitHub's own
         // deployments box; the merge status panel doesn't have one, so add a
         // section to its checks there.
@@ -109,6 +110,51 @@ function findDeploymentBoxes() {
  */
 function findChecksSections() {
     return $('section[aria-label="Checks"]').get();
+}
+/**
+ * The "Deployments" section in the sidebar of the new PR overview page
+ */
+function findSidebarSections() {
+    return $('section[aria-label="Deployments"][data-overview-sidebar-item]').not(`.${OWN_CLASS}`).get();
+}
+/**
+ * The sidebar items of deployments that are waiting, with the run they belong to
+ */
+function sidebarWaitingItems(section) {
+    return $(section).find('li[data-component="ActionList.Item"]').not(`.${OWN_CLASS}`).get()
+        .map((item) => {
+        var _a;
+        const description = $(item).find('[data-component="ActionList.Description"]').first().text();
+        if (!/\bwaiting\b/i.test(description)) {
+            return undefined;
+        }
+        const runUrl = normalizeRunUrl((_a = $(item).find('a[href*="/actions/runs/"]').first().attr('href')) !== null && _a !== void 0 ? _a : '');
+        if (!runUrl) {
+            return undefined;
+        }
+        const environment = $(item).find('[data-component="ActionList.Item.Label"]').first().text().trim();
+        return { item, deployment: Object.assign(Object.assign({}, runUrl), { environments: environment ? [environment] : [] }) };
+    })
+        .filter((x) => x !== undefined);
+}
+function sidebarWaitingDeployments() {
+    return [].concat(...findSidebarSections().map((section) => sidebarWaitingItems(section).map((x) => x.deployment)));
+}
+/**
+ * Combine deployments from different sources into one per run
+ */
+function mergeDeployments(...sources) {
+    const byRun = new Map();
+    for (const d of [].concat(...sources)) {
+        const existing = byRun.get(d.runId);
+        if (!existing) {
+            byRun.set(d.runId, Object.assign(Object.assign({}, d), { environments: [...d.environments] }));
+            continue;
+        }
+        d.environments.filter((env) => !existing.environments.includes(env))
+            .forEach((env) => existing.environments.push(env));
+    }
+    return Array.from(byRun.values());
 }
 /**
  * Read the waiting deployments from the same partial that renders the deployments box.
@@ -236,6 +282,46 @@ function renderButtonsInBox(box, pending) {
     }
 }
 /**
+ * Put a short approve button at the end of each waiting deployment's row in the sidebar
+ */
+function renderButtonsInSidebar(section, pending) {
+    const waiting = sidebarWaitingItems(section);
+    const rendered = new Set();
+    for (const { item, deployment } of waiting) {
+        const existing = $(item).children(`.${OWN_CLASS}`);
+        const p = pending.find((x) => x.runId === deployment.runId);
+        const forItem = p ? [Object.assign(Object.assign({}, p), { environments: deployment.environments })] : [];
+        existing.each((_, el) => { rendered.add(el); });
+        if (!needsRender(existing, forItem)) {
+            continue;
+        }
+        if (forItem.length === 0) {
+            existing.remove();
+            continue;
+        }
+        // Same row as the item: the item's link takes the remaining space
+        $(item).css({ display: 'flex', alignItems: 'center' });
+        $(item).children('a').first().css({ flex: '1 1 auto', minWidth: '0' });
+        const trailing = $('<span>')
+            .addClass(`${OWN_CLASS} flex-shrink-0 pr-2`)
+            .attr('data-signature', signature(forItem))
+            .append(approveButton(forItem[0], { short: true }));
+        if (existing.length > 0) {
+            existing.replaceWith(trailing);
+        }
+        else {
+            $(item).append(trailing);
+        }
+        rendered.add(trailing[0]);
+    }
+    // Remove buttons of items that are no longer waiting
+    $(section).find(`.${OWN_CLASS}`).each((_, el) => {
+        if (!rendered.has(el) && $(el).find('button[data-busy], button[data-done]').length === 0) {
+            $(el).remove();
+        }
+    });
+}
+/**
  * Add a section like GitHub's own merge box sections, in front of the checks
  */
 function renderSection(checks, pending) {
@@ -297,7 +383,7 @@ function buttonRow(pending) {
     }
     return row;
 }
-function approveButton(p) {
+function approveButton(p, options = {}) {
     const label = $('<span>').append('Approve ');
     if (p.environments.length > 0) {
         p.environments.forEach((env, i) => label.append(i > 0 ? ', ' : '', $('<code>').text(env)));
@@ -310,7 +396,8 @@ function approveButton(p) {
     return $('<button>')
         .attr('type', 'button')
         .addClass('btn btn-sm')
-        .append(status, label)
+        .attr(options.short ? { title: label.text(), 'aria-label': label.text() } : {})
+        .append(status, options.short ? $('<span>').text('Approve') : label)
         .on('click', (ev) => __awaiter(this, void 0, void 0, function* () {
         const btn = $(ev.currentTarget);
         btn.attr({ disabled: 'true', 'data-busy': 'true' });
